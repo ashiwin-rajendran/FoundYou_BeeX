@@ -22,6 +22,36 @@ python3 predict.py --classes body --n 10   # look at it, not just the number
 Both indexers also save 100 sample images so you can check the data before
 training — see [Verify the data](#verify-the-data).
 
+## Box prompts for RGB registration
+
+Use `configs/underwater_box.yaml` for the front-camera driver. It starts from
+released FoundYou, uses the driver's `configs/retrieval.yaml` layout and trains
+only the adapters. The reference mask supplies a bounding box. Each edge moves
+independently by up to 15% of the target width or height, clipped to the frame.
+The query mask remains the supervised target. The unlabelled cycle phase still
+uses mask propagation. Validation uses fixed 10% box perturbations. Both splits
+exclude frames containing multiple instances of the prompted class.
+
+From `domain_transfer/`, compare the original checkpoint and the new one on
+the same held-out recordings and prompts. The optional local base checkpoint
+avoids a Hub download. Omit `--base-checkpoint "$base"` to use the Hub.
+
+```bash
+base=/home/ashwin/beex_zmq_ws/src/drivers/target_registration_driver/weights/rgb/foundyou.safetensors
+cfg=configs/underwater_box.yaml
+python3 evaluate.py --config "$cfg" --base-checkpoint "$base" --checkpoint checkpoints/underwater_drone_adapters/adapters_best.pth
+python3 train.py --config "$cfg" --base-checkpoint "$base" --device cuda
+python3 evaluate.py --config "$cfg" --base-checkpoint "$base" --checkpoint checkpoints/underwater_box_adapters/adapters_best.pth
+python3 predict.py --config "$cfg" --base-checkpoint "$base" --checkpoint checkpoints/underwater_box_adapters/adapters_best.pth --out_dir predict_box
+```
+
+The 55-epoch run saves its best validation mIoU under
+`checkpoints/underwater_box_adapters/`. Compare against the old checkpoint
+under this same protocol. The earlier 71.57% used mask prompts and a different
+frame selection. These episodes require the target in both frames, so they
+measure segmentation overlap only. Presence scoring needs verified negative
+examples and separate evaluation.
+
 ## Data
 
 165 recordings, 8,809 frames, **14 trainable classes**, from two stores:

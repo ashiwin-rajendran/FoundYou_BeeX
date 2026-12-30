@@ -43,6 +43,7 @@ def main() -> None:
     parser.add_argument("--max_episodes", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--save_json", default=None)
+    parser.add_argument("--base-checkpoint", help="Local FoundYou weights or Hub repository ID")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -55,9 +56,10 @@ def main() -> None:
     if getattr(dataset, "class_names", None):
         print(f"classes: {', '.join(dataset.class_names)}")
 
-    loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=2)
+    workers = min(2, cfg["training"]["num_workers"]) if device.type == "cuda" else 0
+    loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=workers)
 
-    model = build_model(paths["model_config"], paths["checkpoint"], device)
+    model = build_model(paths["model_config"], args.base_checkpoint or paths["checkpoint"], device)
     if args.checkpoint:
         state = torch.load(args.checkpoint, map_location="cpu")
         state = state.get("model", state)
@@ -73,8 +75,10 @@ def main() -> None:
     print(f"params: {total/1e6:.1f}M total, {trainable/1e6:.2f}M trainable")
 
     metrics = evaluate(model, loader, device, prompt_type=prompt,
-                       threshold=cfg["eval"]["threshold"], max_episodes=args.max_episodes)
-    print(f"\n{args.split}  prompt={prompt}")
+                       threshold=cfg["eval"]["threshold"], max_episodes=args.max_episodes,
+                       box_jitter=cfg["eval"].get("box_jitter", 0.0) if prompt == "box" else 0.0,
+                       box_seed=cfg["eval"].get("box_seed", 1729))
+    print(f"\n{args.split}  prompt={prompt}  box_jitter={metrics['box_jitter']}")
     print(f"  mIoU = {metrics['mIoU']*100:.2f}%")
     print(f"  bIoU = {metrics['bIoU']*100:.2f}%")
     print(f"  episodes = {metrics['episodes']}")

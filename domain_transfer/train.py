@@ -60,14 +60,24 @@ def main() -> None:
     parser.add_argument("--config", default=str(Path(__file__).parent / "configs/underwater_drone.yaml"))
     parser.add_argument("--resume", default=None)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--base-checkpoint", help="Local FoundYou weights or Hub repository ID")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     paths, data_cfg, train_cfg = cfg["paths"], cfg["data"], cfg["training"]
+    if args.base_checkpoint:
+        paths["checkpoint"] = args.base_checkpoint
     loss_cfg, eval_cfg = cfg["loss"], cfg["eval"]
     device = torch.device(args.device)
 
     torch.manual_seed(train_cfg["seed"])
+    train_prompt = train_cfg.get("prompt", eval_cfg["prompt"])
+    train_jitter = train_cfg.get("box_jitter", 0.0)
+    val_jitter = eval_cfg.get("box_jitter", 0.0)
+    if (train_jitter and train_prompt != "box") or (val_jitter and eval_cfg["prompt"] != "box"):
+        raise ValueError("box_jitter requires a box prompt")
+    print(f"prompts    : train {train_prompt} (jitter {train_jitter}), "
+          f"validation {eval_cfg['prompt']} (jitter {val_jitter})")
 
     repo_root = Path(__file__).resolve().parent.parent
     out_dir = Path(paths["output_dir"])
@@ -144,7 +154,7 @@ def main() -> None:
         print(f"resumed    : {resume_path} @ epoch {start_epoch} (best mIoU {best_miou:.4f})")
 
     accum = max(1, train_cfg["accum_steps"])
-    steps_per_epoch = max(1, len(train_loader) // accum)
+    steps_per_epoch = math.ceil(len(train_loader) / accum)
     total_steps = steps_per_epoch * train_cfg["epochs"]
     history = []
 
@@ -152,7 +162,8 @@ def main() -> None:
     # to be compared against.
     if start_epoch == 0:
         baseline = evaluate(model, val_loader, device, eval_cfg["prompt"],
-                            eval_cfg["threshold"], train_cfg["val_max_episodes"])
+                            eval_cfg["threshold"], train_cfg["val_max_episodes"],
+                            val_jitter, eval_cfg.get("box_seed", 1729))
         baseline_miou = baseline["mIoU"]
         # best_miou stays at -1 so the first epoch always writes a checkpoint.
         # Seeding it with the baseline instead meant that a run which never beat
@@ -171,6 +182,7 @@ def main() -> None:
         if unlabelled_loader is not None:
             unlabelled_loader.dataset.set_epoch(epoch)
 
+        prompt_rng = torch.Generator().manual_seed(train_cfg["seed"] + epoch)
         model.train()
         epoch_start = time.time()
         running = {"loss": 0.0, "bce": 0.0, "dice": 0.0}
@@ -178,18 +190,20 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
 
         for it, batch in enumerate(train_loader):
+            group_size = min(accum, len(train_loader) - (it // accum) * accum)
             for i in range(batch["query_image"].shape[0]):
                 with torch.cuda.amp.autocast(enabled=use_amp):
-                    logits, target = forward_episode(model, batch, i, device, eval_cfg["prompt"])
+                    logits, target = forward_episode(model, batch, i, device, train_prompt,
+                                                     train_jitter, prompt_rng)
                     loss, parts = segmentation_loss(
                         logits.float(), target.float(),
                         loss_cfg["bce_weight"], loss_cfg["dice_weight"])
-                scaler.scale(loss / accum).backward()
+                scaler.scale(loss / (group_size * batch["query_image"].shape[0])).backward()
                 for key in running:
                     running[key] += parts[key]
                 counted += 1
 
-            if (it + 1) % accum == 0:
+            if (it + 1) % accum == 0 or it + 1 == len(train_loader):
                 lr = lr_at(global_step, total_steps, train_cfg["lr"],
                            train_cfg["min_lr"], train_cfg["warmup_steps"])
                 for group in optimizer.param_groups:
@@ -247,6 +261,17 @@ def main() -> None:
                     scaler.update()
                     optimizer.zero_grad(set_to_none=True)
 
+            # Skipped pairs can leave a final partial group.
+            if used % accum:
+                scaler.unscale_(optimizer)
+                for param in params:
+                    if param.grad is not None:
+                        param.grad.mul_(accum / (used % accum))
+                torch.nn.utils.clip_grad_norm_(params, train_cfg["grad_clip"])
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+
             if used:
                 entry.update({"cycle_loss": cyc_loss_sum / used,
                               "cycle_iou": cyc_iou_sum / used,
@@ -266,7 +291,8 @@ def main() -> None:
 
         if (epoch + 1) % train_cfg["val_every"] == 0:
             metrics = evaluate(model, val_loader, device, eval_cfg["prompt"],
-                               eval_cfg["threshold"], train_cfg["val_max_episodes"])
+                               eval_cfg["threshold"], train_cfg["val_max_episodes"],
+                               val_jitter, eval_cfg.get("box_seed", 1729))
             entry.update(metrics)
             print(f"epoch {epoch+1}/{train_cfg['epochs']}  loss {train_loss:.4f}  "
                   f"val mIoU {metrics['mIoU']*100:.2f}%  bIoU {metrics['bIoU']*100:.2f}%  "

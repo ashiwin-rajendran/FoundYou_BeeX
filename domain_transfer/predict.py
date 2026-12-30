@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 import torch
 
-from engine import build_labelled_datasets, build_model, forward_episode
+from engine import build_labelled_datasets, build_model, forward_episode, reference_box
 
 MEAN = np.array([0.485, 0.456, 0.406])
 STD = np.array([0.229, 0.224, 0.225])
@@ -58,6 +58,7 @@ def main() -> None:
     parser.add_argument("--out_dir", default="predict_out")
     parser.add_argument("--seed", type=int, default=3)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--base-checkpoint", help="Local FoundYou weights or Hub repository ID")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(open(args.config))
@@ -66,7 +67,7 @@ def main() -> None:
     device = torch.device(args.device)
 
     dataset = build_labelled_datasets(cfg, splits=(args.split,))[args.split]
-    model = build_model(cfg["paths"]["model_config"], cfg["paths"]["checkpoint"], device)
+    model = build_model(cfg["paths"]["model_config"], args.base_checkpoint or cfg["paths"]["checkpoint"], device)
     if args.checkpoint:
         state = torch.load(args.checkpoint, map_location="cpu")
         state = state.get("model", state)
@@ -85,8 +86,12 @@ def main() -> None:
     for i, idx in enumerate(indices):
         sample = dataset[int(idx)]
         batch = {k: batch1(v) if torch.is_tensor(v) else [v] for k, v in sample.items()}
+        prompt = cfg["eval"]["prompt"]
+        jitter = cfg["eval"].get("box_jitter", 0.0)
+        seed = cfg["eval"].get("box_seed", 1729) + int(idx)
         with torch.no_grad():
-            logits, target = forward_episode(model, batch, 0, device)
+            logits, target = forward_episode(model, batch, 0, device, prompt, jitter,
+                                             torch.Generator().manual_seed(seed))
         pred = (logits.sigmoid() > 0.5).cpu().numpy()
         gt = target.cpu().numpy() > 0.5
         score = iou(pred, gt)
@@ -96,7 +101,13 @@ def main() -> None:
         qry_bgr = to_bgr(sample["query_image"])
         gt_img = overlay(qry_bgr, gt, (0, 200, 0))
         pred_img = overlay(qry_bgr, pred, (0, 0, 255))
-        ref_img = overlay(ref_bgr, ref_mask, (0, 200, 0))
+        if prompt == "box":
+            box = reference_box(sample["ref_mask"], jitter, torch.Generator().manual_seed(seed))
+            x1, y1, x2, y2 = box.round().int().tolist()
+            ref_img = ref_bgr.astype(np.uint8)
+            cv2.rectangle(ref_img, (x1, y1), (x2 - 1, y2 - 1), (0, 200, 0), 3)
+        else:
+            ref_img = overlay(ref_bgr, ref_mask, (0, 200, 0))
 
         h = 260
         resize = lambda im: cv2.resize(im, (int(im.shape[1] * h / im.shape[0]), h))

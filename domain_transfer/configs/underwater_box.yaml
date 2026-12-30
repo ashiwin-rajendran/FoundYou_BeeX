@@ -1,0 +1,56 @@
+# Reference box jitter is a fraction of the target width and height per edge.
+# Use --base-checkpoint for an offline copy of the released FoundYou weights.
+run_name: underwater_box_adapters
+description: BeeX front-camera registration with imperfect reference boxes.
+paths:
+  labelled_index: labelled_index.json
+  checkpoint: gabTriv/FoundYou
+  model_config: configs/retrieval.yaml
+  output_dir: domain_transfer/checkpoints/underwater_box_adapters
+  resume_from: ''
+data:
+  source: coco
+  img_size: 518
+  val_fraction: 0.2
+  episodes_per_epoch: 300
+  augment: true
+  classes: []
+  single_instance_only: true
+  min_mask_fraction: 0.001
+training:
+  epochs: 55
+  batch_size: 1
+  accum_steps: 8
+  lr: 0.0001
+  min_lr: 1.0e-06
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  warmup_steps: 50
+  num_workers: 4
+  seed: 17
+  amp: true
+  checkpoint_every: 1
+  val_every: 1
+  val_max_episodes: 0
+  train_mask_decoder: false
+  prompt: box
+  box_jitter: 0.15
+loss:
+  bce_weight: 1.0
+  dice_weight: 1.0
+semisup:
+  enabled: true
+  index_path: unlabelled_index.json
+  pairs_per_epoch: 150
+  frame_gap:
+  - 3
+  - 15
+  weight: 0.5
+  warmup_epochs: 2
+  min_area: 0.02
+  max_area: 0.9
+eval:
+  prompt: box
+  threshold: 0.5
+  box_jitter: 0.1
+  box_seed: 1729

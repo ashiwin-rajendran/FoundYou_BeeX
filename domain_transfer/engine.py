@@ -22,6 +22,7 @@ if str(REPO) not in sys.path:
 
 from models.foundyou import build_foundyou                 # noqa: E402
 from util.commons import load_checkpoint                   # noqa: E402
+from datasets.transform_utils import mask_to_bbox
 from util.promptable_utils import build_prompt_dict        # noqa: E402
 from metrics.segmentation import (                         # noqa: E402
     BinarySegmentationEvaluator,
@@ -89,12 +90,34 @@ def trainable_summary(model: torch.nn.Module) -> Tuple[int, int]:
     return trainable, total
 
 
+def reference_box(mask: torch.Tensor, jitter: float = 0.0,
+                  generator: torch.Generator = None) -> torch.Tensor:
+    """Simulate a hand-drawn box in image coordinates, keeping the target centre inside."""
+    if not 0 <= jitter <= 0.4:
+        raise ValueError("box_jitter must be between 0 and 0.4")
+    box = mask_to_bbox(mask)
+    if box is None:
+        raise ValueError("Cannot prompt from an empty reference mask")
+    height, width = mask.shape
+    # Convert inclusive pixel indices to the driver's exclusive lower-right corner.
+    box[2:] += 1
+    if jitter:
+        size = box[2:] - box[:2]
+        noise = torch.rand(4, generator=generator) * 2 - 1
+        box += noise * size.repeat(2) * jitter
+    box[0::2].clamp_(0, width)
+    box[1::2].clamp_(0, height)
+    return box
+
+
 def forward_episode(
     model: torch.nn.Module,
     batch: Dict[str, torch.Tensor],
     index: int,
     device: torch.device,
     prompt_type: str = "mask",
+    box_jitter: float = 0.0,
+    generator: torch.Generator = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run one episode. Returns (logits[H,W], ground-truth[H,W]).
 
@@ -105,11 +128,15 @@ def forward_episode(
     accumulation (train.accum_steps) for a larger effective batch.
     """
     ref_image = batch["ref_image"][index].to(device)
-    ref_mask = batch["ref_mask"][index].to(device)[None, None]     # [1,1,S,S]
+    ref_mask = batch["ref_mask"][index]
     query_image = batch["query_image"][index].to(device)[None]     # [1,3,S,S]
     query_mask = batch["query_mask"][index].to(device)             # [S,S]
 
-    prompt = build_prompt_dict(ref_mask, prompt_type, device)
+    if prompt_type == "box":
+        prompt_input = reference_box(ref_mask, box_jitter, generator)
+    else:
+        prompt_input = ref_mask[None, None]
+    prompt = build_prompt_dict(prompt_input, prompt_type, device)
     context = model.encode_references([ref_image], [prompt])
     logits = model.segment_candidates(query_image, context)        # [1,S,S]
     return logits[0], query_mask
@@ -147,16 +174,21 @@ def evaluate(
     prompt_type: str = "mask",
     threshold: float = 0.5,
     max_episodes: int = 0,
+    box_jitter: float = 0.0,
+    box_seed: int = 1729,
 ) -> Dict[str, float]:
     """mIoU / boundary-IoU over episodes, using the repo's own metric classes."""
     model.eval()
     evaluator = BinarySegmentationEvaluator()
     meter = BinarySegmentationMeter()
 
+    # Reset the stream for identical validation prompts across epochs and checkpoints.
+    generator = torch.Generator()
     seen = 0
     for batch in loader:
         for i in range(batch["query_image"].shape[0]):
-            logits, target = forward_episode(model, batch, i, device, prompt_type)
+            logits, target = forward_episode(model, batch, i, device, prompt_type,
+                                             box_jitter, generator.manual_seed(box_seed + seen))
             pred = (logits.sigmoid() > threshold).cpu()
             gt = target.cpu() > 0.5
             inter, union, b_inter, b_union = evaluator.classify_prediction(pred, gt)
@@ -178,6 +210,7 @@ def evaluate(
     per_class = {name: stats["intersection"] / (stats["union"] + 1e-10)
                  for name, stats in meter.groups.items()}
     return {"mIoU": miou, "bIoU": mbiou, "episodes": seen,
+            "prompt": prompt_type, "box_jitter": box_jitter, "box_seed": box_seed,
             "per_class": dict(sorted(per_class.items(), key=lambda kv: -kv[1]))}
 
 
